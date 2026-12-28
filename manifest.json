@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "dylan.ai-tuner",
+  "name": "AI Tuner",
+  "version": "1.0.0",
+  "author": "Dylan Collins",
+  "license": "MIT",
+  "description": "Pick what you want from a local AI model and load the measured setup that delivers it.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "AI Tuner",
+    "description": "Tune local AI models by outcome instead of settings.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

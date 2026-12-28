@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Turn plain goals into a measured local-AI setup, and load it.
+
+usage: ai-tuner status | set KEY=VALUE... | apply | stop
+Goals: priority=fastest|balanced|smartest  context=200|256|500|1000  room=on|off
+"""
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "ai-tuner"
+LMS = HOME / ".lmstudio"
+STRATA_URL, LMS_URL = "http://127.0.0.1:8080", "http://127.0.0.1:1234"
+QWEN_ID = "qwen4-35b-a3b-gsq-rco-q4_k_s"
+GSQ = "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF"
+Q3 = GSQ + "/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"
+Q4 = "unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+DRAFTER = GSQ + "/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+
+GOALS = {"priority": ("fastest", "balanced", "smartest"), "context": ("200", "256", "500", "1000"), "room": ("on", "off")}
+DEFAULTS = {"priority": "balanced", "context": "256", "room": "on"}
+CONTEXT_TOKENS = {"200": 200_000, "256": 256_000, "500": 500_000, "1000": 1_000_000}
+BALANCED_MIN_SPEED = 100  # tokens/s on code: "balanced" means the smartest setup at least this fast
+ROOM_GB = 7.5             # RAM left over for other apps when room=on
+
+# Every number was measured on an RTX 4080 16 GB with 32 GB RAM; see RESULTS.md.
+# smart is a rank: Muse outscores Qwen4 on published benchmarks, then more precise weights and context memory rank higher.
+# ram/vram are what the setup needs free (GB, MiB); left is the RAM that remained with only a desktop running.
+SETUPS = {
+    "qwen-256k":     dict(name="Qwen4 · Q4 · 256K", engine="strata", ctx=262144, code=188, prose=138, read=6000, smart=1, ram=18.5, vram=0, left=8.1, keep=10, reserve=1024, kv="int8"),
+    "qwen-256k-max": dict(name="Qwen4 · Q4 · 256K, all memory", engine="strata", ctx=262144, code=248, prose=176, read=5900, smart=1, ram=23.5, vram=0, left=2.5, keep=0, reserve=512, kv="int8"),
+    "qwen-512k":     dict(name="Qwen4 · Q4 · 512K", engine="strata", ctx=524288, code=178, prose=136, read=4600, smart=1, ram=21, vram=0, left=4.9, keep=7, reserve=1024, kv="int8"),
+    "qwen-1m":       dict(name="Qwen4 · Q4 · 1M", engine="strata", ctx=1048576, code=134, prose=115, read=3200, smart=1, ram=21, vram=0, left=4.5, keep=7, reserve=1024, kv="q4_0"),
+    "muse-q3-200k":  dict(name="Muse Glimmer · Q3 · 200K", engine="lms", ctx=204800, code=147, prose=73, read=1520, smart=4, ram=3, vram=14800, left=24.9, file=Q3, kv="q8_0", draft=True),
+    "muse-q3-256k":  dict(name="Muse Glimmer · Q3 · 256K", engine="lms", ctx=262144, code=150, prose=72, read=1400, smart=3, ram=3, vram=14450, left=24.9, file=Q3, kv="q4_0", draft=True),
+    "muse-q3-512k":  dict(name="Muse Glimmer · Q3 · 512K", engine="lms", ctx=524288, code=53, prose=54, read=2000, smart=2, ram=3, vram=13600, left=25.6, file=Q3, kv="q4_0", draft=False),
+    "muse-q4-200k":  dict(name="Muse Glimmer · Q4 · 200K", engine="lms", ctx=204800, code=15, prose=16, read=980, smart=5, ram=5, vram=14300, left=25.7, file=Q4, kv="q4_0", draft=False, cpu_ffn=7),
+}
+
+
+def pick(goals):
+    """The setup that best meets the goals, and one sentence saying why."""
+    fits = {k: s for k, s in SETUPS.items() if s["ctx"] >= CONTEXT_TOKENS[goals["context"]]}
+    note = ""
+    if goals["room"] == "on":
+        roomy = {k: s for k, s in fits.items() if s["left"] >= ROOM_GB}
+        # Room is a preference, reading length is a requirement: say so when both cannot be met.
+        fast_enough = [s for s in roomy.values() if s["code"] >= BALANCED_MIN_SPEED]
+        if roomy and (goals["priority"] == "smartest" or fast_enough):
+            fits = roomy
+        else:
+            note = " Nothing this fast at this length leaves room for other apps, so close them first."
+    if goals["priority"] == "fastest":
+        key, why = max(fits, key=lambda k: (fits[k]["code"], fits[k]["prose"])), "The fastest setup that reads this much."
+    elif goals["priority"] == "smartest":
+        key, why = max(fits, key=lambda k: fits[k]["smart"]), "The most capable setup that reads this much, whatever its speed."
+    else:
+        quick = {k: s for k, s in fits.items() if s["code"] >= BALANCED_MIN_SPEED}
+        key, why = max(quick, key=lambda k: (quick[k]["smart"], quick[k]["code"])), "The most capable setup that still feels quick."
+    return key, why + note
+
+
+def get_json(url):
+    try:
+        with urllib.request.urlopen(url, timeout=2) as r:
+            return json.loads(r.read(1_000_000)).get("data") or []
+    except (OSError, ValueError):
+        return []
+
+
+def read_state():
+    try:
+        saved = json.loads((STATE / "state.json").read_text())
+    except (OSError, ValueError):
+        saved = {}
+    goals = {k: saved.get(k) if saved.get(k) in GOALS[k] else d for k, d in DEFAULTS.items()}
+    return goals, saved.get("applied")
+
+
+def write_state(goals, applied):
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / "state.json.tmp"
+    tmp.write_text(json.dumps({**goals, "applied": applied}))
+    tmp.replace(STATE / "state.json")
+
+
+def probe(applied):
+    """What is really loaded now: a setup key, "other" for a model this tool did not load, or None."""
+    for m in get_json(STRATA_URL + "/v1/models"):
+        ctx = m.get("context_length")
+        same = [k for k, s in SETUPS.items() if s["engine"] == "strata" and s["ctx"] == ctx and m.get("id") == QWEN_ID]
+        return applied if applied in same else same[0] if same else "other"
+    for m in get_json(LMS_URL + "/api/v0/models"):
+        if m.get("state") == "loaded" and m.get("type") != "embeddings":
+            key = str(m.get("id", "")).removeprefix("local/")
+            return key if SETUPS.get(key, {}).get("engine") == "lms" else "other"
+    return None
+
+
+def run(cmd, timeout=300):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"{Path(cmd[0]).name} did not finish within {timeout} seconds")
+    if p.returncode:
+        lines = [x.strip() for x in (p.stderr + "\n" + p.stdout).splitlines() if x.strip()]
+        sys.exit(f"{Path(cmd[0]).name} failed: {lines[-1][:300] if lines else 'no message'}")
+    return p.stdout
+
+
+def tool(name, fallback):
+    path = shutil.which(name) or (str(fallback) if fallback.exists() else None)
+    return path or sys.exit(f"{name} is not installed. See the README.")
+
+
+def strata():
+    return tool("strata", HOME / ".local/bin/strata")
+
+
+def lms():
+    return tool("lms", LMS / "bin/lms")
+
+
+def free_memory():
+    kb = next(int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith("MemAvailable"))
+    out = run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"], 10)
+    return kb / 1024**2, int(out.splitlines()[0])
+
+
+def write_virtual_model(key):
+    """An LM Studio model entry that carries the tuned load settings."""
+    s = SETUPS[key]
+    args = [("--n-cpu-ffn", str(s["cpu_ffn"]))] if s.get("cpu_ffn") else []
+    if s["draft"]:
+        args = [("--spec-type", "draft-dflash"), ("--spec-draft-model", str(LMS / "models" / DRAFTER)), ("--spec-draft-ngl", "99"),
+                ("--spec-draft-n-max", "7"), ("--spec-draft-n-ubatch", "256")]
+    cache = {"checked": True, "value": s["kv"]}
+    load = {"contextLength": s["ctx"], "numParallelSessions": 1, "flashAttention": "on", "llama.autoFit": False,
+            "llama.acceleration.offloadRatio": "max", "llama.physicalBatchSize": 256,
+            "llama.kCacheQuantizationType": cache, "llama.vCacheQuantizationType": cache,
+            "llama.argumentsOverride": {"enabled": bool(args), "disabledParameters": [], "excludeAllConfig": False,
+                                        "overrideParameters": [{"key": k, "value": v} for k, v in args]}}
+    predict = {"temperature": 1.0, "topKSampling": 64, "topPSampling": {"checked": True, "value": 0.95},
+               "minPSampling": {"checked": False, "value": 0}, "repeatPenalty": {"checked": False, "value": 1.0}}
+    fields = lambda prefix, d: {"fields": [{"key": prefix + k, "value": v} for k, v in d.items()]}
+    model = {
+        "model": "local/" + key, "base": s["file"],
+        "metadataOverrides": {"domain": "llm", "architectures": ["muse-glimmer"], "compatibilityTypes": ["gguf"], "paramsStrings": ["30B"],
+                              "minMemoryUsageBytes": s["vram"] * 1024**2, "contextLengths": [1048576], "reasoning": True, "trainedForToolUse": True},
+        "config": {"load": fields("llm.load.", load), "operation": fields("llm.prediction.", predict)},
+        # Without this LM Studio leaves Muse on its longest thinking level.
+        "customFields": [{"key": "reasoningEffort", "displayName": "Reasoning Effort", "description": "How much Muse thinks before answering.",
+                          "type": "select", "defaultValue": "medium",
+                          "options": [{"value": v, "label": v.capitalize()} for v in ("low", "medium", "high", "xhigh")],
+                          "effects": [{"type": "setJinjaVariable", "variable": "reasoning_effort"}]}]}
+    folder = LMS / "hub/models/local" / key
+    text = "# Written by ai-tuner; edits are overwritten.\n" + json.dumps(model, indent=1) + "\n"  # JSON is valid YAML
+    if (folder / "model.yaml").exists() and (folder / "model.yaml").read_text() == text:
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "model.yaml").write_text(text)
+    (folder / "manifest.json").write_text(json.dumps({"type": "model", "owner": "local", "name": key, "dependencies": [], "revision": 1}))
+
+
+def check_ready(key, running):
+    """Stop before anything is unloaded if the new setup cannot work."""
+    s = SETUPS[key]
+    if s["engine"] == "strata":
+        if QWEN_ID not in run([strata(), "models", "list"], 60):
+            sys.exit("Qwen4 is not downloaded yet. See the README.")
+    else:
+        lms()
+        missing = [f for f in [s["file"]] + [DRAFTER] * s["draft"] if not (LMS / "models" / f).exists()]
+        if missing:
+            sys.exit(f"{Path(missing[0]).name} is not downloaded yet. See the README.")
+    ram, vram = free_memory()
+    now = SETUPS.get(running)
+    if running == "other":
+        return  # its memory use is unknown; the engine reports a failed load itself
+    if now:
+        ram += now["ram"]
+        vram = 99999  # the loaded setup gives its graphics memory back
+    if ram < s["ram"]:
+        sys.exit(f"Not enough free memory: this needs {s['ram']:g} GB and {ram:.0f} GB is available. Close some apps and try again.")
+    if vram < s["vram"]:
+        sys.exit(f"Not enough graphics memory: this needs {s['vram'] / 1024:.1f} GB and {vram / 1024:.1f} GB is free. Close games or Blender and try again.")
+
+
+def unload():
+    if get_json(STRATA_URL + "/v1/models"):
+        run([strata(), "launch", "--stop"], 60)
+    if any(m.get("state") == "loaded" for m in get_json(LMS_URL + "/api/v0/models")):
+        run([lms(), "unload", "--all"], 60)
+
+
+def apply(key):
+    s = SETUPS[key]
+    if s["engine"] == "strata":
+        run([strata(), "launch", "--family", "qwen4-35b-a3b", "--model", "GSQ-RCO-Q4_K_S", "--context", str(s["ctx"]), "--kv", s["kv"],
+             "--vision", "cpu", "--parallel", "1", "--mtp", "on", "--effort", "high", "--draft-vocab", "en",
+             "--set", f"ram-keep-gib={s['keep']}", "--vram-reserve-mib", str(s["reserve"]),
+             "--save-preset", "AI Tuner " + key, "--yes", "--no-tui", "--restart"])
+    else:
+        write_virtual_model(key)
+        if not get_json(LMS_URL + "/api/v0/models"):
+            run([lms(), "server", "start", "--bind", "127.0.0.1"], 60)
+        run([lms(), "load", "local/" + key, "-y"])
+
+
+def status():
+    goals, applied = read_state()
+    running = probe(applied)
+    key, why = pick(goals)
+    show = lambda k: {"key": k, **{f: SETUPS[k][f] for f in ("name", "code", "prose", "read", "left", "ctx")},
+                      "url": (STRATA_URL if SETUPS[k]["engine"] == "strata" else LMS_URL) + "/v1"}
+    return {"goals": goals, "pick": show(key), "why": why, "running": show(running) if running in SETUPS else None, "other": running == "other"}
+
+
+def main(argv):
+    if not argv or argv[0] not in ("status", "set", "apply", "stop"):
+        sys.exit(__doc__.strip())
+    if argv[0] == "status":
+        print(json.dumps(status()))
+        return
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another change is still in progress.")
+        goals, applied = read_state()
+        if argv[0] == "set":
+            for item in argv[1:]:
+                k, _, v = item.partition("=")
+                if v not in GOALS.get(k, ()):
+                    sys.exit(f"Unknown goal: {item[:60]}")
+                goals[k] = v
+            write_state(goals, applied)
+        elif argv[0] == "stop":
+            unload()
+            write_state(goals, None)
+        else:
+            key, _ = pick(goals)
+            check_ready(key, probe(applied))
+            unload()
+            apply(key)
+            write_state(goals, key)
+            if probe(key) != key:
+                sys.exit("The model was started but is not answering.")
+    print(json.dumps(status()))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
